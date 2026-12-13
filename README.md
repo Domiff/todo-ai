@@ -12,7 +12,8 @@ are found by meaning for each question, and an LLM (via **OpenRouter**) answers 
   locally with [FastEmbed](https://qdrant.github.io/fastembed/)
 - **RabbitMQ** + [aio-pika](https://aio-pika.readthedocs.io/) — task events from todo-api
   ([CloudEvents](https://cloudevents.io/) JSON, parsed with pydantic)
-- [httpx](https://www.python-httpx.org/) — requests to the LLM (OpenRouter, OpenAI-compatible API)
+- [httpx](https://www.python-httpx.org/) — LLM (OpenRouter) and `POST {AUTH_URL}/auth/verify` in todo-auth
+- [authx](https://github.com/GrantVortex/authx) — read the Bearer access token from the request
 
 RabbitMQ, Qdrant and logging (Grafana / Loki) are not part of this repository: they run in the
 separate **todo-infrastructure** stack.
@@ -51,6 +52,11 @@ cp .env_template .env
 The variables:
 
 ```env
+IS_DEBUG=true            # false in production; /docs and OpenAPI only when true
+
+# Auth (todo-auth JWT RS256; copy keys/jwt-public.pem from todo-auth)
+AUTH_URL=http://127.0.0.1:8010   # http://todo-auth:8010 in Docker on todo-network
+
 # LLM (OpenRouter)
 API_KEY=                 # OpenRouter API key
 AI_URL=https://openrouter.ai/api/v1
@@ -70,6 +76,9 @@ RABBITMQ_PORT=5672
 QDRANT_HOST=localhost    # todo-qdrant when running in todo-network
 QDRANT_PORT=6333
 ```
+
+Put the auth service public key at `keys/jwt-public.pem` (same file as in todo-auth). Docker Compose
+mounts `./keys` read-only into the container.
 
 Optional RAG settings (`backend/core/settings.py`, `RagSettings`):
 
@@ -93,6 +102,20 @@ Server settings (`UvicornSettings`), all optional:
 | `UVICORN_PROXY_HEADERS`       | `true`    | trust `X-Forwarded-Proto` / `X-Forwarded-For` from a proxy    |
 | `UVICORN_FORWARDED_ALLOW_IPS` | `*`       | which addresses may send these headers                        |
 | `UVICORN_ROOT_PATH`           | empty     | path prefix, if a proxy serves the app under one              |
+
+App settings (`AppSettings`):
+
+| Variable    | Default | Description                                      |
+|-------------|---------|--------------------------------------------------|
+| `IS_DEBUG`  | `true`  | when `true`, serves `/docs` and `/openapi.json` |
+
+Auth settings (`AuthSettings`):
+
+| Variable          | Default                 | Description                                      |
+|-------------------|-------------------------|--------------------------------------------------|
+| `AUTH_URL`        | required                | base URL of todo-auth (no trailing slash)        |
+| `JWT_PUBLIC_KEY`  | `keys/jwt-public.pem`   | path to the RS256 public key (authx)              |
+| `JWT_ALGORITHM`   | `RS256`                 | must match todo-auth                             |
 
 ### Infrastructure
 
@@ -142,8 +165,12 @@ The first indexing or search downloads the embedding model from Hugging Face (~1
 |--------------|-----------|----------------------|----------------------------------------------------------------|
 | AI (Uvicorn) | `todo-ai` | 8020 (not published) | Reachable as `todo-ai:8020` from other services in `todo-network` |
 
-The port is not published and the service is not behind Caddy: `POST /ai/ask` takes `user_id` from
-the request body, so it must stay internal until it is authenticated (see [API](#api)).
+The container port is not published to the host. From the browser, use **todo-infrastructure**
+Caddy: `POST /ai/ask` on the same `SITE_ADDRESS` as todo-api and todo-auth (`/ai/*` →
+`todo-ai:8020`). Clients must send a valid **Bearer** access token (see [API](#api)).
+
+Mount `./keys` with `jwt-public.pem` and set `AUTH_URL=http://todo-auth:8010` so verify works on
+`todo-network`.
 
 The embedding model is not in the image: `./models` is mounted to `/app/models`
 (`RAG_MODELS_DIR`). If the folder is empty, the model is downloaded there on the first indexing or
@@ -163,14 +190,26 @@ Proxy in Docker:
 
 ## API
 
-### `POST /ai/ask` (protected by JWT)
+### `POST /ai/ask`
+
+Requires the todo-auth **access token** in the `Authorization` header. The service reads the token
+with authx, calls `POST {AUTH_URL}/auth/verify`, and uses the returned user `id` for RAG search.
+Invalid or missing tokens return `401`.
 
 #### Request
+
+Header: `Authorization: Bearer <access_token>`
+
+Body:
+
 ```json
 {"text": "Do I have tasks about the report?"}
 ```
 
+There is no `user_id` in the body.
+
 #### Response
+
 ```json
 {"text": "Yes, task 12: Prepare the weekly report."}
 ```
@@ -183,8 +222,10 @@ Interactive docs: `/docs` (only when `IS_DEBUG=true`).
 backend/
 ├── main.py                 # app = create_app(); python -m backend.main runs Uvicorn
 ├── core/
-│   ├── settings.py         # pydantic-settings: app, rabbitmq, http, ai, qdrant, rag, uvicorn
+│   ├── settings.py         # pydantic-settings: app, rabbitmq, http, ai, qdrant, rag, uvicorn, auth
 │   ├── setup.py            # create_app(), lifespan: connections, collection, consumer
+│   ├── depends.py          # CurrentUserIdDep: Bearer token + /auth/verify
+│   ├── security.py         # AuthX (JWT from headers)
 │   ├── http.py             # shared httpx client (timeouts, limits, proxy per host)
 │   └── logging.py          # JSON logging
 ├── infrastructures/
@@ -199,6 +240,7 @@ backend/
     ├── schemas.py          # QuestionSchema, AnswerSchema
     ├── services.py         # system prompt, context, LLM request, get_answer
     └── router.py           # POST /ai/ask
+keys/                       # jwt-public.pem from todo-auth (gitignored, mounted in Docker)
 models/                     # embedding model cache (gitignored, mounted in Docker)
 Dockerfile
 docker-compose.yml          # ai service only; infrastructure is in todo-infrastructure
@@ -217,12 +259,13 @@ todo-api ──► todo.tasks (topic) ──tasks.#──► todo-ai.tasks ─�
 | `todo.task.updated.v1` | re-index the task               |
 | `todo.task.deleted.v1` | remove the task from the index  |
 
-The payload is todo-api's `TaskData`; todo-ai reads only the fields it needs (`task_id`, `user_id`,
-`title`, `body`, `completed`, `deadline`, `priority`, `category`). An unknown event type is rejected.
+The payload matches todo-api's `TaskData`; extra fields (e.g. `tg_id`, `changed_via`) are ignored.
+Indexing uses `task_id`, `user_id`, `title`, `body`, `completed`, `deadline`, `priority`,
+`category`. An unknown event type is rejected.
 
-If a message fails, it is logged as `Failed to handle message` and rejected without requeue; the
-queue has no dead letter queue yet, so such a message is lost. If the consumer itself stops (for
-example, the queue does not exist), it is logged as `Consumer stopped`.
+If a message fails, it is logged as `Failed to handle message` and rejected without requeue;
+RabbitMQ moves it to `todo-ai.tasks.dlq` (see todo-infrastructure `definitions.json`). If the
+consumer itself stops (for example, the queue does not exist), it is logged as `Consumer stopped`.
 
 Only changes made after todo-ai started are indexed; tasks created earlier have to be indexed once
 separately.
