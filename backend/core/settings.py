@@ -79,6 +79,32 @@ class AuthSettings(BaseSettings):
     JWT_ALGORITHM: str = "RS256"
 
 
+class CORSSettings(AppSettings):
+    CORS_ORIGINS: list[str] = [
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ]
+    CORS_ALLOW_CREDENTIALS: bool = True
+    CORS_ALLOW_METHODS: list[str] = ["*"]
+    CORS_ALLOW_HEADERS: list[str] = ["*"]
+
+
+class DBSettings(AppSettings):
+    POSTGRES_DB: str
+    POSTGRES_USER: str
+    POSTGRES_PASSWORD: str
+    POSTGRES_HOST: str
+    POSTGRES_PORT: int
+    DB_ECHO: bool = False
+
+    @property
+    def url(self) -> str:
+        return (
+            f"postgresql+asyncpg://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}"
+            f"@{self.POSTGRES_HOST}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
+        )
+
+
 class Settings(AppSettings):
     app: AppSettings = AppSettings()
     rabbitmq: RabbitMQSettings = RabbitMQSettings()
@@ -88,6 +114,8 @@ class Settings(AppSettings):
     rag: RagSettings = RagSettings()
     uvicorn: UvicornSettings = UvicornSettings()
     auth: AuthSettings = AuthSettings()
+    cors: CORSSettings = CORSSettings()
+    db: DBSettings = DBSettings()
 
 
 settings = Settings()

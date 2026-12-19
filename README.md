@@ -14,19 +14,27 @@ are found by meaning for each question, and an LLM (via **OpenRouter**) answers 
   ([CloudEvents](https://cloudevents.io/) JSON, parsed with pydantic)
 - [httpx](https://www.python-httpx.org/) — LLM (OpenRouter) and `POST {AUTH_URL}/auth/verify` in todo-auth
 - [authx](https://github.com/GrantVortex/authx) — read the Bearer access token from the request
+- [SQLAlchemy](https://www.sqlalchemy.org/) 2 async + [Alembic](https://alembic.sqlalchemy.org/) +
+  [asyncpg](https://magicstack.github.io/asyncpg/) — one chat per user in PostgreSQL
 
-RabbitMQ, Qdrant and logging (Grafana / Loki) are not part of this repository: they run in the
-separate **todo-infrastructure** stack.
+RabbitMQ, Qdrant, PostgreSQL and logging (Grafana / Loki) are not part of this repository: they run
+in the separate **todo-infrastructure** stack.
 
 ## How it works
 
 ```
 todo-api ──event──► RabbitMQ (todo.tasks) ──► todo-ai.tasks ──► consumer ──► Qdrant
                                                                               │
-POST /ai/ask ──► search the user's tasks by meaning ◄─────────────────────────┘
+POST /ai/chat ──► load this user's chat (create on first message)             │
+                     │                                                        │
+                     ▼                                                        │
+              history + search the user's tasks by meaning ◄──────────────────┘
                      │ found tasks
                      ▼
-              system prompt + tasks + question ──► LLM ──► answer
+              system prompt + tasks + history + question ──► LLM ──► answer
+                     │
+                     ▼
+              save question/answer in PostgreSQL
 ```
 
 - **Indexing.** Every task change in todo-api publishes an event with the full task. todo-ai reads
@@ -38,6 +46,8 @@ POST /ai/ask ──► search the user's tasks by meaning ◄──────�
 - **Search.** A question is embedded with the same model and searched among the **asking user's**
   tasks only (filter by `user_id`). Up to `RAG_TOP_K` tasks go into the prompt.
 - **Answer.** The LLM gets a system prompt with the found tasks and is told to answer only from them.
+  Prior Q/A from this user's chat is included as history. The new turn is saved in PostgreSQL.
+  One user has one chat: it is created on the first `POST /ai/chat` and reused after that.
 
 ## Getting started
 
@@ -53,6 +63,8 @@ The variables:
 
 ```env
 IS_DEBUG=true            # false in production; /docs and OpenAPI only when true
+
+CORS_ORIGINS=["http://localhost:5173","http://127.0.0.1:5173"]
 
 # Auth (todo-auth JWT RS256; copy keys/jwt-public.pem from todo-auth)
 AUTH_URL=http://127.0.0.1:8010   # http://todo-auth:8010 in Docker on todo-network
@@ -75,6 +87,13 @@ RABBITMQ_PORT=5672
 # Qdrant
 QDRANT_HOST=localhost    # todo-qdrant when running in todo-network
 QDRANT_PORT=6333
+
+# PostgreSQL
+POSTGRES_DB=todo_ai
+POSTGRES_USER=todo_ai
+POSTGRES_PASSWORD=
+POSTGRES_HOST=localhost  # todo-pg when running in todo-network
+POSTGRES_PORT=5432
 ```
 
 Put the auth service public key at `keys/jwt-public.pem` (same file as in todo-auth). Docker Compose
@@ -109,6 +128,14 @@ App settings (`AppSettings`):
 |-------------|---------|--------------------------------------------------|
 | `IS_DEBUG`  | `true`  | when `true`, serves `/docs` and `/openapi.json` |
 
+CORS (`CORSSettings`): credentials are allowed, so origins must be explicit (not `*`). Defaults
+are the Vite ports below; override with `CORS_ORIGINS` in `.env`.
+
+| Variable                 | Default                                              | Description        |
+|--------------------------|------------------------------------------------------|--------------------|
+| `CORS_ORIGINS`           | `http://localhost:5173`, `http://127.0.0.1:5173`     | allowed origins    |
+| `CORS_ALLOW_CREDENTIALS` | `true`                                               | cookies / auth     |
+
 Auth settings (`AuthSettings`):
 
 | Variable          | Default                 | Description                                      |
@@ -123,7 +150,15 @@ todo-ai needs, from todo-infrastructure:
 
 - **RabbitMQ** with the queue `todo-ai.tasks` bound to the `todo.tasks` exchange by `tasks.#`
   (declared in `rabbitmq/definitions.json`, imported by the `rabbitmq-init` container);
-- **Qdrant** (`qdrant/qdrant`, port 6333).
+- **Qdrant** (`qdrant/qdrant`, port 6333);
+- **PostgreSQL** with a service database `todo_ai` (create the role and database like `todo_api` /
+  `todo_auth` in todo-infrastructure). Then apply Alembic:
+
+  ```bash
+  uv run alembic upgrade head
+  ```
+
+  From the host set `POSTGRES_HOST=127.0.0.1` (or `localhost`); in Docker use `todo-pg`.
 
 The Qdrant collection and its payload indexes (`user_id`, `completed`) are created on startup.
 
@@ -153,21 +188,21 @@ The first indexing or search downloads the embedding model from Hugging Face (~1
 
 1. Start todo-infrastructure (RabbitMQ with the `todo-ai.tasks` queue and Qdrant).
 
-2. Set the Docker hosts in `.env`: `RABBITMQ_HOST=todo-rabbitmq`, `QDRANT_HOST=todo-qdrant`
-   (as in `.env_template`).
+2. Set the Docker hosts in `.env`: `RABBITMQ_HOST=todo-rabbitmq`, `QDRANT_HOST=todo-qdrant`,
+   `POSTGRES_HOST=todo-pg` (as in `.env_template`).
 
 3. Build and start the service:
    ```bash
    docker compose up -d --build
    ```
 
-| Service      | Container | Port                 | Notes                                                          |
-|--------------|-----------|----------------------|----------------------------------------------------------------|
-| AI (Uvicorn) | `todo-ai` | 8020 (not published) | Reachable as `todo-ai:8020` from other services in `todo-network` |
+| Service      | Container | Port                          | Notes                                                          |
+|--------------|-----------|-------------------------------|----------------------------------------------------------------|
+| AI (Uvicorn) | `todo-ai` | `8020:8020`                   | Also `todo-ai:8020` from other services in `todo-network`      |
 
-The container port is not published to the host. From the browser, use **todo-infrastructure**
-Caddy: `POST /ai/ask` on the same `SITE_ADDRESS` as todo-api and todo-auth (`/ai/*` →
-`todo-ai:8020`). Clients must send a valid **Bearer** access token (see [API](#api)).
+From the browser, **todo-infrastructure** Caddy proxies `/ai/*` to `todo-ai:8020` on the same
+`SITE_ADDRESS` as todo-api and todo-auth. Direct access is `http://localhost:8020`. Clients must
+send a valid **Bearer** access token (see [API](#api)).
 
 Mount `./keys` with `jwt-public.pem` and set `AUTH_URL=http://todo-auth:8010` so verify works on
 `todo-network`.
@@ -190,11 +225,15 @@ Proxy in Docker:
 
 ## API
 
-### `POST /ai/ask`
+Both routes require the todo-auth **access token** in the `Authorization` header. The service reads
+the token with authx, calls `POST {AUTH_URL}/auth/verify`, and uses the returned user `id` for RAG
+search and to load that user's single chat. Invalid or missing tokens return `401`. There is no
+`user_id` or `chat_id` in the request: the chat is looked up by the authenticated user and created
+on the first `POST /ai/chat`.
 
-Requires the todo-auth **access token** in the `Authorization` header. The service reads the token
-with authx, calls `POST {AUTH_URL}/auth/verify`, and uses the returned user `id` for RAG search.
-Invalid or missing tokens return `401`.
+### `POST /ai/chat`
+
+Ask a question. History from this user's chat is sent to the LLM; the new turn is stored.
 
 #### Request
 
@@ -203,15 +242,33 @@ Header: `Authorization: Bearer <access_token>`
 Body:
 
 ```json
-{"text": "Do I have tasks about the report?"}
+{"question": "Do I have tasks about the report?"}
 ```
-
-There is no `user_id` in the body.
 
 #### Response
 
 ```json
-{"text": "Yes, task 12: Prepare the weekly report."}
+{"answer": "Yes, task 12: Prepare the weekly report."}
+```
+
+LLM failures are `500`.
+
+### `GET /ai/chat`
+
+Same Bearer token. Returns this user's messages. If the user has not asked yet, the list is empty
+(`[]`); the chat is not created until the first `POST /ai/chat`.
+
+```json
+[
+  {
+    "id": 1,
+    "user_id": 3,
+    "chat_id": 1,
+    "question": "Do I have tasks about the report?",
+    "answer": "Yes, task 12: Prepare the weekly report.",
+    "created_at": "2026-12-19T14:00:00+00:00"
+  }
+]
 ```
 
 Interactive docs: `/docs` (only when `IS_DEBUG=true`).
@@ -222,28 +279,34 @@ Interactive docs: `/docs` (only when `IS_DEBUG=true`).
 backend/
 ├── main.py                 # app = create_app(); python -m backend.main runs Uvicorn
 ├── core/
-│   ├── settings.py         # pydantic-settings: app, rabbitmq, http, ai, qdrant, rag, uvicorn, auth
+│   ├── settings.py         # pydantic-settings: app, rabbitmq, http, ai, db, cors, qdrant, rag, uvicorn, auth
 │   ├── setup.py            # create_app(), lifespan: connections, collection, consumer
-│   ├── depends.py          # CurrentUserIdDep: Bearer token + /auth/verify
+│   ├── depends.py          # SessionDep, CurrentUserIdDep: Bearer token + /auth/verify
 │   ├── security.py         # AuthX (JWT from headers)
 │   ├── http.py             # shared httpx client (timeouts, limits, proxy per host)
 │   └── logging.py          # JSON logging
 ├── infrastructures/
 │   ├── rabbitmq.py         # connection, Event[DataT] envelope, consume() / consumer()
-│   └── qdrant.py           # AsyncQdrantClient connection
+│   ├── qdrant.py           # AsyncQdrantClient connection
+│   └── postgresql.py       # engine, session_maker, Base, get_session
 ├── rag/
 │   ├── schemas.py          # TaskEventTypes, TaskData (event payload), SearchResult
 │   ├── stores.py           # QdrantStore: collection, upsert, payload, delete, search
 │   ├── services.py         # QdrantService: index_task, delete_task, search_tasks
 │   └── handlers.py         # handle_task_event: dispatch by event type
 └── assistant/
-    ├── schemas.py          # QuestionSchema, AnswerSchema
-    ├── services.py         # system prompt, context, LLM request, get_answer
-    └── router.py           # POST /ai/ask
+    ├── models.py           # Chat, Message
+    ├── schemas.py          # QuestionSchema, AnswerSchema, MessageSchema
+    ├── repositories.py     # ChatRepository, MessageRepository
+    ├── services.py         # AssistantService: RAG + chat history + persist
+    ├── depends.py          # AssistantServiceDep
+    └── router.py           # POST /ai/chat, GET /ai/chat
 keys/                       # jwt-public.pem from todo-auth (gitignored, mounted in Docker)
 models/                     # embedding model cache (gitignored, mounted in Docker)
 Dockerfile
 docker-compose.yml          # ai service only; infrastructure is in todo-infrastructure
+alembic.ini
+migrations/
 .env_template
 ```
 

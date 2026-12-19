@@ -22,6 +22,8 @@ ENV PYTHONUNBUFFERED=1 \
 
 COPY --from=builder /usr/local /usr/local
 
+COPY alembic.ini ./
+COPY migrations ./migrations
 COPY backend ./backend
 
 EXPOSE 8020

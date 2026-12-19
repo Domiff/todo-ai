@@ -1,6 +1,7 @@
 from contextlib import AsyncExitStack, asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from backend.assistant.router import router as assistant_router
 from backend.core.http import http_client_manager
@@ -42,6 +43,13 @@ def create_app() -> FastAPI:
         version=settings.app.APP_VERSION,
         lifespan=lifespan,
         openapi_url="/openapi.json" if settings.app.IS_DEBUG else None,
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors.CORS_ORIGINS,
+        allow_credentials=settings.cors.CORS_ALLOW_CREDENTIALS,
+        allow_methods=settings.cors.CORS_ALLOW_METHODS,
+        allow_headers=settings.cors.CORS_ALLOW_HEADERS,
     )
     app.include_router(assistant_router)
 

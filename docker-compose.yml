@@ -5,6 +5,8 @@ services:
       dockerfile: Dockerfile
     env_file:
       - .env
+    ports:
+      - "8020:8020"
     volumes:
       - ./models:/app/models
       - ./keys/:/app/keys:ro
