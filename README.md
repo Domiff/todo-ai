@@ -16,6 +16,7 @@ are found by meaning for each question, and an LLM (via **OpenRouter**) answers 
 - [authx](https://github.com/GrantVortex/authx) — read the Bearer access token from the request
 - [SQLAlchemy](https://www.sqlalchemy.org/) 2 async + [Alembic](https://alembic.sqlalchemy.org/) +
   [asyncpg](https://magicstack.github.io/asyncpg/) — one chat per user in PostgreSQL
+- [sqladmin](https://aminalaee.dev/sqladmin/) — admin panel at `/ai/admin` for todo-auth superusers
 
 RabbitMQ, Qdrant, PostgreSQL and logging (Grafana / Loki) are not part of this repository: they run
 in the separate **todo-infrastructure** stack.
@@ -63,6 +64,7 @@ The variables:
 
 ```env
 IS_DEBUG=true            # false in production; /docs and OpenAPI only when true
+ADMIN_SECRET_KEY=        # signs the admin session cookie
 
 CORS_ORIGINS=["http://localhost:5173","http://127.0.0.1:5173"]
 
@@ -126,7 +128,7 @@ App settings (`AppSettings`):
 
 | Variable    | Default | Description                                      |
 |-------------|---------|--------------------------------------------------|
-| `IS_DEBUG`  | `true`  | when `true`, serves `/docs` and `/openapi.json` |
+| `IS_DEBUG`  | `true`  | when `true`, serves `/docs` and `/openapi.json`; admin cookie over HTTP |
 
 CORS (`CORSSettings`): credentials are allowed, so origins must be explicit (not `*`). Defaults
 are the Vite ports below; override with `CORS_ORIGINS` in `.env`.
@@ -143,6 +145,13 @@ Auth settings (`AuthSettings`):
 | `AUTH_URL`        | required                | base URL of todo-auth (no trailing slash)        |
 | `JWT_PUBLIC_KEY`  | `keys/jwt-public.pem`   | path to the RS256 public key (authx)              |
 | `JWT_ALGORITHM`   | `RS256`                 | must match todo-auth                             |
+
+Admin (`AdminSettings`):
+
+| Variable            | Default      | Description                                      |
+|---------------------|--------------|--------------------------------------------------|
+| `ADMIN_SECRET_KEY`  | required     | signs the admin session cookie                   |
+| `ADMIN_BASE_URL`    | `/ai/admin`  | path behind Caddy (`/ai/*` → todo-ai)            |
 
 ### Infrastructure
 
@@ -273,14 +282,32 @@ Same Bearer token. Returns this user's messages. If the user has not asked yet, 
 
 Interactive docs: `/docs` (only when `IS_DEBUG=true`).
 
+## Admin panel
+
+`/ai/admin` (through Caddy: the same `SITE_ADDRESS` as `/ai/*`; locally also
+`http://localhost:8020/ai/admin`). Only **active superusers** from todo-auth can log in: the form
+posts email and password to `{AUTH_URL}/auth/login`, then checks `/auth/verify`. Promote a user in
+todo-auth (admin or SQL):
+
+```sql
+UPDATE users SET is_superuser = true WHERE email = 'admin@example.com';
+```
+
+Views are grouped in the sidebar:
+
+| Category      | View     | What you can do |
+|---------------|----------|-----------------|
+| **Assistant** | Chats    | One row per user (`user_id` unique) |
+| **Assistant** | Messages | Questions and answers in those chats |
+
 ## Project structure
 
 ```
 backend/
 ├── main.py                 # app = create_app(); python -m backend.main runs Uvicorn
 ├── core/
-│   ├── settings.py         # pydantic-settings: app, rabbitmq, http, ai, db, cors, qdrant, rag, uvicorn, auth
-│   ├── setup.py            # create_app(), lifespan: connections, collection, consumer
+│   ├── settings.py         # pydantic-settings: app, rabbitmq, http, ai, db, cors, admin, qdrant, rag, uvicorn, auth
+│   ├── setup.py            # create_app(), lifespan, CORS, sqladmin
 │   ├── depends.py          # SessionDep, CurrentUserIdDep: Bearer token + /auth/verify
 │   ├── security.py         # AuthX (JWT from headers)
 │   ├── http.py             # shared httpx client (timeouts, limits, proxy per host)
@@ -294,15 +321,18 @@ backend/
 │   ├── stores.py           # QdrantStore: collection, upsert, payload, delete, search
 │   ├── services.py         # QdrantService: index_task, delete_task, search_tasks
 │   └── handlers.py         # handle_task_event: dispatch by event type
-└── assistant/
-    ├── models.py           # Chat, Message
-    ├── schemas.py          # QuestionSchema, AnswerSchema, MessageSchema
-    ├── repositories.py     # ChatRepository, MessageRepository
-    ├── services.py         # AssistantService: RAG + chat history + persist
-    ├── depends.py          # AssistantServiceDep
-    └── router.py           # POST /ai/chat, GET /ai/chat
+├── assistant/
+│   ├── models.py           # Chat, Message
+│   ├── schemas.py          # QuestionSchema, AnswerSchema, MessageSchema
+│   ├── repositories.py     # ChatRepository, MessageRepository
+│   ├── services.py         # AssistantService: RAG + chat history + persist
+│   ├── admin.py            # ChatAdmin, MessageAdmin
+│   ├── depends.py          # AssistantServiceDep
+│   └── router.py           # POST /ai/chat, GET /ai/chat
+└── admin/                  # sqladmin setup and admin login backend
 keys/                       # jwt-public.pem from todo-auth (gitignored, mounted in Docker)
 models/                     # embedding model cache (gitignored, mounted in Docker)
+templates/sqladmin/         # sqladmin template overrides (email login form)
 Dockerfile
 docker-compose.yml          # ai service only; infrastructure is in todo-infrastructure
 alembic.ini

@@ -3,6 +3,8 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from backend.admin.setup import setup_admin
+from backend.assistant.admin import ChatAdmin, MessageAdmin
 from backend.assistant.router import router as assistant_router
 from backend.core.http import http_client_manager
 from backend.core.logging import get_logger, setup_logging
@@ -52,5 +54,9 @@ def create_app() -> FastAPI:
         allow_headers=settings.cors.CORS_ALLOW_HEADERS,
     )
     app.include_router(assistant_router)
+
+    admin = setup_admin(app)
+    admin.add_view(ChatAdmin)
+    admin.add_view(MessageAdmin)
 
     return app

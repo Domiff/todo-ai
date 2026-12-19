@@ -24,6 +24,7 @@ COPY --from=builder /usr/local /usr/local
 
 COPY alembic.ini ./
 COPY migrations ./migrations
+COPY templates ./templates
 COPY backend ./backend
 
 EXPOSE 8020

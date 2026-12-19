@@ -105,6 +105,11 @@ class DBSettings(AppSettings):
         )
 
 
+class AdminSettings(AppSettings):
+    ADMIN_SECRET_KEY: str
+    ADMIN_BASE_URL: str = "/ai/admin"
+
+
 class Settings(AppSettings):
     app: AppSettings = AppSettings()
     rabbitmq: RabbitMQSettings = RabbitMQSettings()
@@ -116,6 +121,7 @@ class Settings(AppSettings):
     auth: AuthSettings = AuthSettings()
     cors: CORSSettings = CORSSettings()
     db: DBSettings = DBSettings()
+    admin: AdminSettings = AdminSettings()
 
 
 settings = Settings()
