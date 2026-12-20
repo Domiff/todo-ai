@@ -193,6 +193,33 @@ The first indexing or search downloads the embedding model from Hugging Face (~1
 `RAG_MODELS_DIR`, so it takes a few minutes. Behind a proxy, set `HTTPS_PROXY` in the environment:
 `PROXY` from `.env` is used only by the HTTP client for the LLM.
 
+## Tests
+
+pytest (pytest-asyncio, Faker) hits `POST`/`GET /ai/chat` through httpx. The LLM call is replaced
+with an in-memory fake (**no OpenRouter**). Qdrant runs in-process (`AsyncQdrantClient(":memory:")`)
+with the real store and FastEmbed, so index/search/filter by `user_id` are exercised without a
+Qdrant server or RabbitMQ. Auth is overridden: tests do not call `POST /auth/verify`.
+
+Chat tests use Postgres from `.env` and delete created chats afterwards. The embedding model is
+read from `RAG_MODELS_DIR` (already cached after a local run).
+
+```bash
+uv sync
+uv run pytest tests
+```
+
+Needs `keys/jwt-public.pem` (imported with the app) and, for chat tests, migrations applied and
+Postgres at `POSTGRES_HOST`. From the host do not edit `.env`; override the host in the command if
+it still points at a Docker hostname (`todo-pg`, `pg`):
+
+```bash
+POSTGRES_HOST=127.0.0.1 uv run pytest tests
+```
+
+Coverage: `/ai/chat` (answer, RAG context, history, isolation by user, 401/422), task text and
+prompt context, index vs payload update when the text is unchanged, delete, and
+created/updated/deleted/unknown events.
+
 ## Docker Compose
 
 1. Start todo-infrastructure (RabbitMQ with the `todo-ai.tasks` queue and Qdrant).
@@ -337,6 +364,7 @@ Dockerfile
 docker-compose.yml          # ai service only; infrastructure is in todo-infrastructure
 alembic.ini
 migrations/
+tests/                      # pytest: /ai/chat, RAG index/events (LLM and Qdrant faked)
 .env_template
 ```
 
